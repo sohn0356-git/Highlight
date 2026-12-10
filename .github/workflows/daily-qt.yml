@@ -1,6 +1,10 @@
 name: Daily QT Fetcher
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/highlight-qt-recovery/request.json'
   schedule:
     - cron: '30 14 * * *'
     - cron: '00 15 * * *'
@@ -11,25 +15,48 @@ on:
         description: 'QT 날짜 (YYYY-MM-DD, 비워두면 오늘)'
         required: false
 
+permissions:
+  contents: read
+
+concurrency:
+  group: highlight-daily-qt
+  cancel-in-progress: false
+
 jobs:
   fetch-qt:
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 24
 
+      - name: Validate separately triggered recovery
+        id: recovery
+        if: github.event_name == 'push'
+        run: node scripts/resolve-daily-qt-recovery.mjs
+
+      - name: Test QT guards
+        run: node scripts/test-daily-qt-recovery.mjs
+
       - name: Fetch and store QT
+        if: github.event_name != 'push' || steps.recovery.outputs.date != ''
         env:
           SUPABASE_URL: https://afrzmtwakfkujsnxwinb.supabase.co
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          REQUESTED_QT_DATE: ${{ steps.recovery.outputs.date || inputs.date }}
+          QT_RECOVERY_ONLY: ${{ steps.recovery.outputs.date != '' && '1' || '0' }}
         run: |
-          if [ -n "${{ github.event.inputs.date }}" ]; then
-            node scripts/fetch-daily-qt.mjs "${{ github.event.inputs.date }}"
-          else
-            node scripts/fetch-daily-qt.mjs
-          fi
+          for attempt in 1 2 3; do
+            if timeout 65s node scripts/fetch-daily-qt.mjs "${REQUESTED_QT_DATE}"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 30; fi
+          done
+          exit 1

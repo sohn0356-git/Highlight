@@ -3,6 +3,8 @@ name: Build & Deploy to GitHub Pages
 on:
   push:
     branches: ["main"]
+    paths-ignore:
+      - '.github/highlight-qt-recovery/request.json'
   workflow_dispatch:
 
 permissions:
