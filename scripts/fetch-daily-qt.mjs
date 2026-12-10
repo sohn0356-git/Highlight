@@ -2,18 +2,11 @@
  * 드라노 QT 자동 가져오기 스크립트 (plain fetch 사용 - supabase-js 불필요)
  * GitHub Actions에서 매일 실행, supabase REST API에 저장
  */
+import { pathToFileURL } from "node:url";
+import { koreanDate } from "./resolve-daily-qt-recovery.mjs";
+
 const SUPABASE_URL = process.env.SUPABASE_URL || "";
 const SUPABASE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
-
-if (!SUPABASE_URL || !SUPABASE_KEY) {
-  console.error("Missing SUPABASE_URL or SUPABASE_KEY env vars");
-  process.exit(1);
-}
-
-function koreaDateStr(d) {
-  const date = d || new Date();
-  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul" }).format(date);
-}
 
 async function sbRest(method, path, body) {
   const headers = {
@@ -23,7 +16,7 @@ async function sbRest(method, path, body) {
     "Prefer": method === "POST" ? "return=representation" : "return=representation",
   };
   const url = `${SUPABASE_URL}${path}`;
-  const resp = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const resp = await fetch(url, { method, headers, signal: AbortSignal.timeout(15000), body: body ? JSON.stringify(body) : undefined });
   const text = await resp.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
@@ -34,10 +27,10 @@ async function sbRest(method, path, body) {
 }
 
 async function fetchDurannoHTML(qtDate) {
-  const url = `https://www.duranno.com/qt/view/bible.asp?qtDate=${qtDate}`;
+  const url = `https://www.duranno.com/qt/view/bible.asp?qtDate=${qtDate}&d=k`;
   console.log(`Fetching: ${url}`);
   try {
-    const resp = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (compatible; HighlightBot/1.0)" } });
+    const resp = await fetch(url, { signal: AbortSignal.timeout(18000), headers: { "User-Agent": "Mozilla/5.0 (compatible; HighlightBot/1.0)" } });
     if (!resp.ok) {
       console.error(`HTTP ${resp.status}`);
       return null;
@@ -70,81 +63,52 @@ function stripTags(html) {
     .trim();
 }
 
-function normalizeBibleText(text) {
-  if (!text) return text;
-  let result = text
-    .replace(/(\d{1,3})\s*([가-힣])/g, "$1 $2")
-    .replace(/(?=\b\d{1,3}\s+[가-힣])/g, "\n")
-    .replace(/\n{3,}/g, "\n\n");
-
-  // Remove standalone section header lines (Korean text + verse reference)
-  result = result.split("\n").filter(line => {
-    if (/^\d{1,3}\s/.test(line.trim())) return true;
-    if (/\d+\s*:\s*\d+/.test(line) && !/^\d{1,3}\s/.test(line.trim())) return false;
-    return true;
-  }).join("\n");
-
-  // Remove section-header text embedded at end of a verse line
-  // Example: "...나를 돕게 하소서 방황하는 종을 찾으소서 119:176" -> "...나를 돕게 하소서"
-  result = result.split("\n").map(line => {
-    const m = line.match(/[가-힣]+\s*\d+\s*:\s*\d+(?:~\d+)?\s*$/);
-    if (!m || !m.index) return line;
-    const before = line.substring(0, m.index).trimEnd();
-    if (!before || /^\d{1,3}\s/.test(before.trim())) return line;
-    return before;
-  }).join("\n");
-
-  // Remove embedded section headers at end of verse lines
-  result = result.split("\n").map(line => {
-    const chapterMatch = line.match(/(\d+\s*:\s*\d+[~\-]\d+)\s*$/);
-    if (!chapterMatch || !chapterMatch.index) return line;
-    const refStart = chapterMatch.index;
-    const beforeRef = line.substring(0, refStart).trimEnd();
-    if (!beforeRef) return line;
-    let lastDigitIdx = -1;
-    for (let i = beforeRef.length - 1; i >= 0; i--) {
-      if (/\d/.test(beforeRef[i])) { lastDigitIdx = i; break; }
-    }
-    if (lastDigitIdx < 0) return line;
-    const afterDigit = beforeRef.substring(lastDigitIdx + 1);
-    if (!afterDigit.trim()) return line;
-    if (/^\d/.test(afterDigit.trim())) return line;
-    const headerStart = beforeRef.indexOf(afterDigit.trim());
-    if (headerStart <= 0) return line;
-    return beforeRef.substring(0, headerStart).trimEnd();
-  }).join("\n");
-
-  // Clean trailing whitespace, empty lines, and verse-number-only lines
-  result = result.split("\n")
-    .map(l => l.trimEnd())
-    .filter(l => l.trim().length > 0 && !/^\d{1,3}$/.test(l.trim()))
-    .join("\n");
-  return result.trim();
+export function validateDate(input) {
+  if (typeof input !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(input)) {
+    throw new Error("Invalid QT date (expected YYYY-MM-DD).");
+  }
+  const parsed = new Date(`${input}T00:00:00Z`);
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== input) {
+    throw new Error("Invalid QT calendar date.");
+  }
+  return input;
 }
 
-function parseDurannoHTML(html, qtDate) {
-  const h1Regex = /<h1[^>]*>([\s\S]*?)<\/h1>/g;
-  const h1s = [...html.matchAll(h1Regex)].map((m) => m[1]);
-  const rawPassage = h1s.length > 1 ? stripTags(h1s[h1s.length - 1]) : "";
+const referencePattern = /^([가-힣]+)\s+(\d+)\s*:\s*(\d+)(?:\s*[-~–]\s*(?:(\d+)\s*:\s*)?(\d+))?$/;
 
-  let passage = rawPassage.trim();
-  const passageMatch = passage.match(/^([가-힣]+(?:\s?[0-9]+)?(?:\s?[0-9]+)?(?:\s?:\s?[0-9~\-]+))/);
-  let bibleReference = passage;
-  // Verse (section title) is no longer extracted
-  if (passageMatch) {
-    bibleReference = passageMatch[1].trim();
-  }
+export function parseDurannoHTML(html, qtDate) {
+  validateDate(qtDate);
+  const date = html.match(/\b(?:var|let|const)\s+qtDate\s*=\s*["'](\d{4})-(\d{1,2})-(\d{1,2})["']/);
+  const sourceDate = date ? [date[1], date[2].padStart(2, "0"), date[3].padStart(2, "0")].join("-") : "";
+  if (sourceDate !== qtDate) throw new Error(`Requested ${qtDate}, source returned ${sourceDate || "no date"}.`);
 
-  const bibleDivRegex = /<div[^>]*class="[^"]*\bbible\b[^"]*"[^>]*>([\s\S]*?)<\/div>/;
-  const bibleMatch = html.match(bibleDivRegex);
-  let bibleText = "";
-  if (bibleMatch) {
-    bibleText = stripTags(bibleMatch[1]).trim();
+  const headings = [...html.matchAll(/<h1\b[^>]*>([\s\S]*?)<\/h1>/gi)];
+  const bibleReference = headings.flatMap(([, heading]) => [
+    ...[...heading.matchAll(/<span\b[^>]*>([\s\S]*?)<\/span>/gi)].map(([, span]) => stripTags(span)),
+    stripTags(heading),
+  ]).find(value => referencePattern.test(value)) || "";
+  const reference = bibleReference.match(referencePattern);
+  if (!reference) throw new Error("Missing Korean QT passage reference.");
+  const [, , chapter, first, finalChapter, last] = reference;
+
+  const bible = html.match(/<div\b[^>]*class=["'][^"']*\bbible\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1] || "";
+  const rows = [...bible.matchAll(/<tr\b[^>]*>\s*<th\b[^>]*>\s*(\d+)\s*<\/th>\s*<td\b[^>]*>([\s\S]*?)<\/td>\s*<\/tr>/gi)]
+    .map(([, n, body]) => ({ n: Number(n), body: stripTags(body) }));
+  const firstNumber = Number(first);
+  const lastNumber = Number(last || first);
+  const lastChapter = Number(finalChapter || chapter);
+  let currentChapter = Number(chapter);
+  let expected = firstNumber;
+  if (!rows.length || firstNumber < 1 || lastNumber < 1 || !Number(chapter)) throw new Error("Missing Korean QT verses.");
+  for (const row of rows) {
+    if (row.n === 1 && expected > 1 && row !== rows[0] && currentChapter < lastChapter) {
+      currentChapter++;
+      expected = 1;
+    }
+    if (row.n !== expected++ || !/[가-힣]/.test(row.body)) throw new Error("Missing or invalid Korean QT verses.");
   }
-  if (!bibleText) {
-    const tables = [...html.matchAll(/<table[^>]*>([\s\S]*?)<\/table>/g)];
-    bibleText = tables.map((t) => stripTags(t[1]).trim()).filter((t) => t.length > 3).join("\n");
-  }
+  if (currentChapter !== lastChapter || rows.at(-1).n !== lastNumber) throw new Error("Incomplete Korean QT passage.");
+  const bibleText = rows.map(({ n, body }) => `${n} ${body}`).join("\n");
 
   const medStart = html.indexOf("묵상 도우미");
   let meditation = "";
@@ -182,8 +146,6 @@ function parseDurannoHTML(html, qtDate) {
     song = sg;
   }
 
-  bibleText = normalizeBibleText(bibleText);
-
   return {
     passage: bibleReference,
     content: bibleText,
@@ -195,62 +157,73 @@ function parseDurannoHTML(html, qtDate) {
   };
 }
 
-async function storeQT(qtData, qtDate) {
-  // Check existing
-  const existing = await sbRest("GET", `/rest/v1/qt_today?select=id&date=eq.${qtDate}&limit=1`);
-  const hasExisting = Array.isArray(existing) && existing.length > 0;
+async function readQT(date) {
+  const params = new URLSearchParams({ select: "id,date,passage,content,updated_at", date: `eq.${date}`, limit: "1" });
+  const result = await sbRest("GET", `/rest/v1/qt_today?${params}`);
+  if (!Array.isArray(result)) throw new Error("Could not verify existing QT.");
+  return result[0] || null;
+}
 
+async function storeQT(qtData, date, prior, recoveryOnly) {
   const payload = {
-    date: qtDate,
-    passage: qtData.passage || "",
-    verse: null,
-    content: qtData.content || "",
-    prayer: qtData.prayer || "",
-    song: qtData.song || "",
-    helper: qtData.helper || "",
-    question1: qtData.question1 || "",
-    question2: qtData.question2 || "",
-    source: "duranno",
-    updated_at: new Date().toISOString(),
+    date, passage: qtData.passage, verse: null, content: qtData.content,
+    prayer: qtData.prayer, song: qtData.song, helper: qtData.helper,
+    question1: qtData.question1, question2: qtData.question2,
+    source: "duranno", updated_at: new Date().toISOString(),
   };
-
-  if (hasExisting) {
-    const data = await sbRest("PATCH", `/rest/v1/qt_today?date=eq.${qtDate}`, payload);
-    return { ok: true, data, action: "updated" };
-  } else {
-    const row = { id: crypto.randomUUID(), ...payload, created_at: new Date().toISOString() };
-    const data = await sbRest("POST", "/rest/v1/qt_today", [row]);
-    return { ok: true, data, action: "inserted" };
+  if (prior) {
+    const params = new URLSearchParams({ date: `eq.${date}` });
+    if (recoveryOnly) {
+      params.set("id", `eq.${prior.id}`);
+      params.set("updated_at", prior.updated_at ? `eq.${prior.updated_at}` : "is.null");
+      // Keep editor-written notes, titles and other fields when filling a partial row.
+      for (const key of ["verse", "prayer", "song", "helper", "question1", "question2"]) delete payload[key];
+    }
+    const result = await sbRest("PATCH", `/rest/v1/qt_today?${params}`, payload);
+    if (!Array.isArray(result) || !result.length) throw new Error("QT changed before recovery; recheck without overwriting.");
+    return "updated";
   }
+  const result = await sbRest("POST", "/rest/v1/qt_today", [{ id: crypto.randomUUID(), ...payload, created_at: new Date().toISOString() }]);
+  if (!Array.isArray(result) || !result.length) throw new Error("QT insert not confirmed.");
+  return "inserted";
 }
 
-async function main() {
-  const targetDate = process.argv[2] || koreaDateStr();
-  console.log(`[QT Fetcher] Target date: ${targetDate}`);
+export function hasPublishedQT(row, date) {
+  // Preserve teacher-edited Korean scripture even if their text is not numbered.
+  return row?.date === date && referencePattern.test(row.passage?.trim() || "") &&
+    /[가-힣]/.test(row.content || "");
+}
 
-  const html = await fetchDurannoHTML(targetDate);
-  if (!html) {
-    console.error(`Failed to fetch duranno for ${targetDate}`);
-    process.exit(1);
-  }
+export async function updateQT({
+  date, recoveryOnly = false, now = () => new Date(), read = readQT,
+  fetchSource = fetchDurannoHTML, store = storeQT,
+}) {
+  validateDate(date);
+  const ensureCurrent = () => {
+    if (recoveryOnly && date !== koreanDate(now())) throw new Error("Recovery only accepts the current KST date.");
+  };
+  ensureCurrent();
+  const prior = await read(date);
+  if (recoveryOnly && hasPublishedQT(prior, date)) return { action: "already published" };
+  const html = await fetchSource(date);
+  if (!html) throw new Error(`Failed to fetch Duranno for ${date}.`);
+  const qt = parseDurannoHTML(html, date);
+  ensureCurrent();
+  const latest = recoveryOnly ? await read(date) : prior;
+  if (recoveryOnly && hasPublishedQT(latest, date)) return { action: "already published" };
+  ensureCurrent();
+  const action = await store(qt, date, latest, recoveryOnly);
+  return { action, passage: qt.passage, bodyLength: qt.content.length };
+}
 
-  const parsed = parseDurannoHTML(html, targetDate);
-  console.log(`[QT Fetcher] Parsed passage: "${parsed.passage}"`);
-  // verse removed
-  console.log(`[QT Fetcher] Content length: ${parsed.content.length}`);
-  console.log(`[QT Fetcher] Prayer length: ${parsed.prayer.length}`);
-  console.log(`[QT Fetcher] Song length: ${parsed.song.length}`);
-  console.log(`[QT Fetcher] Helper length: ${parsed.helper.length}`);
-
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  const date = process.argv[2] || koreanDate();
   try {
-    const result = await storeQT(parsed, targetDate);
-    console.log(`[QT Fetcher] SUCCESS (${result.action}) for ${targetDate}`);
-    console.log(JSON.stringify({ passage: parsed.passage, contentLength: parsed.content.length }, null, 2));
-    process.exit(0);
-  } catch (e) {
-    console.error(`[QT Fetcher] FAILED: ${e.message}`);
-    process.exit(1);
+    if (!SUPABASE_URL || !SUPABASE_KEY) throw new Error("Missing Supabase workflow configuration.");
+    const result = await updateQT({ date, recoveryOnly: process.env.QT_RECOVERY_ONLY === "1" });
+    console.log(`[QT Fetcher] SUCCESS for ${date}: ${JSON.stringify(result)}`);
+  } catch (error) {
+    console.error(`[QT Fetcher] FAILED for ${date}: ${error.message}`);
+    process.exitCode = 1;
   }
 }
-
-main();

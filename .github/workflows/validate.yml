@@ -3,6 +3,8 @@ on:
   pull_request:
   push:
     branches: [main, 'codex/**']
+    paths-ignore:
+      - '.github/highlight-qt-recovery/request.json'
 permissions:
   contents: read
 jobs:
