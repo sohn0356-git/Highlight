@@ -1,0 +1,32 @@
+name: Verify Highlight QT recovery push
+on:
+  push:
+    branches: [test/highlight-qt-recovery-push]
+    paths:
+      - '.github/highlight-qt-recovery/request.json'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node scripts/test-daily-qt-recovery.mjs
+      - name: Verify current Duranno source without writing to Supabase
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {updateQT} from './scripts/fetch-daily-qt.mjs';
+          import {requestPath} from './scripts/resolve-daily-qt-recovery.mjs';
+          const {date} = JSON.parse(readFileSync(requestPath, 'utf8'));
+          const result = await updateQT({
+            date, recoveryOnly:true, read: async () => null,
+            store: async (qt) => { assert.ok(qt.content.length > 10); return 'validated without writing'; },
+          });
+          console.log(JSON.stringify(result));
+          JS
